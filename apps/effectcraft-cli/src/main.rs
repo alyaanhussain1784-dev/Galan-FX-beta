@@ -132,6 +132,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            anyway (it fails with exit 1 otherwise)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           render/render-frame warn on stderr about failing expressions
+                                           they hit, in any comp they render (render: on any rendered frame); the exit code stays 0
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -144,7 +146,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            lighting change, occlusion, leaving and re-entering the frame
   script FILE.jsx [F.ecproj] | --eval CODE run JavaScript with the After Effects-style object model
                                            (app.project, comps, layers, properties…); prints writeLn
-                                           output and the result; errors exit 1 with file:line:col
+                                           output and the result; errors exit 1 with file:line:col;
+                                           failing expressions it leaves in the project are warned about
   replay SCRIPT.jsonl [--keep-going]       replay a repro script headless (journal.export, crash repros):
                                            per-step ok/error and the first failure; exits 1 when a step
                                            fails, an expectation is not met or a command panics
@@ -565,6 +568,48 @@ fn tool(b: &mut Backend, name: &str, a: Value) -> Result<Value, Failure> {
     }
 }
 
+/// The error bar's lines from an `expr.errors` reply: a render that evaluates a failing
+/// expression still succeeds, so `render`, `render-frame` and `script` name what failed (#3444).
+/// `Err` holds why the check could not run, so it is reported instead of passing as clean; nothing
+/// is printed here, so the caller decides where the warning goes.
+type ExpressionCheck = Result<Vec<String>, String>;
+
+fn expression_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionCheck {
+    r.map(|r| r["text"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()).map_err(|e| e.to_string())
+}
+
+/// Every comp's failing expressions at its current time, the check `script` runs once it succeeds
+/// (whether it saved through `--save`/`--save-as`, `app.project.save()`, or not at all). It covers
+/// the whole project the script leaves behind, including expressions that were already broken: one
+/// expression evaluation per comp, no rendering.
+/// The first comp whose check can't run stops it: the rest would fail the same way, and one
+/// "could not check" warning is clearer than one per comp.
+fn project_expression_errors(b: &mut Backend) -> ExpressionCheck {
+    let p = match tool(b, "get_project", json!({})) {
+        Ok(p) => p,
+        Err(Failure::Usage(e) | Failure::Error(e)) => return Err(e),
+    };
+    let comps: Vec<u64> = p["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "Composition").filter_map(|i| i["id"].as_u64()).collect();
+    let mut errors = vec![];
+    for id in comps {
+        errors.extend(expression_errors(b.exec("expr.errors", json!({"comp": id})))?);
+    }
+    Ok(errors)
+}
+
+/// One stderr line per failing expression, or one line saying the check could not run; the exit
+/// code stays 0 so existing callers keep working.
+fn warn_expression_errors(check: &ExpressionCheck) {
+    match check {
+        Ok(errors) => {
+            for e in errors {
+                note!("warning: expression error: {e}");
+            }
+        }
+        Err(e) => note!("warning: could not check expressions: {e}"),
+    }
+}
+
 /// `script FILE.jsx [project]` / `script --eval CODE`: run JavaScript against a headless session
 /// (an empty project unless one is given, or `--demo`) or the running app (`--bridge`).
 fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
@@ -577,10 +622,15 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
     let mut b = backend(args, false)?;
     let r = b.exec("script.run", json!({"code": code, "name": name}))?;
     let saved = maybe_save(&mut b, args)?;
+    let check = if r["error"].is_null() { project_expression_errors(&mut b) } else { Ok(vec![]) };
+    let errors = check.clone().unwrap_or_default();
     if json_out {
         let mut o = r.clone();
         if let Some(p) = &saved {
             o["saved"] = json!(p);
+        }
+        if !errors.is_empty() {
+            o["expressionErrors"] = json!(errors);
         }
         emit(&o, true);
     } else {
@@ -594,6 +644,8 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
             note!("saved {p}");
         }
     }
+    // After the script's own output, so a warning (or "could not check") doesn't land above it.
+    warn_expression_errors(&check);
     if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
         let pos = match (e["line"].as_u64(), e["column"].as_u64()) {
             (Some(l), Some(c)) => format!(":{l}:{c}"),
@@ -864,7 +916,11 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let t0 = std::time::Instant::now();
             let f = b.render_to_file(comp.as_ref(), time, max_side, args.flag("--transparent"), &out)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
+            let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
+            let errors = frame_expression_errors(&mut b, f.expression_errors, &f.comp, f.time);
+            if !errors.is_empty() {
+                info["expressionErrors"] = json!(errors);
+            }
             if json_out {
                 emit(&info, true);
             } else {
@@ -1144,6 +1200,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     }
     let mut results = vec![];
     let mut failed = vec![];
+    let mut checks = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
@@ -1153,11 +1210,17 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                     note!("timing: {}", t.summary());
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+                // Besides what the render itself hit, the syntax errors that disabled an expression, read
+                // at the first output frame (on the frame grid, at or after the span's start).
+                let start = s.project.comp(it.comp).map(|c| it.settings.frame_time(c, 0).seconds()).unwrap_or(0.0);
+                checks.push((results.len() - 1, it.id, it.comp.0, start));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
         }
     }
+    // Checked after the loop, which borrows the queue.
+    attach_expression_errors(&mut s, &mut results, checks);
     if !failed.is_empty() {
         return Err(Failure::Error(failed.join("; ")));
     }
@@ -1165,6 +1228,91 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         emit(&json!({"rendered": results}), true);
     }
     Ok(())
+}
+
+/// The syntax errors that disabled an expression, from an `expr.errors` reply: the part of the error
+/// bar a render can't hit, as it never evaluates those expressions. `Err` as in [`expression_errors`].
+fn syntax_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionCheck {
+    r.map(|r| {
+        let text = r["text"].as_array().cloned().unwrap_or_default();
+        r["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(text)
+            .filter(|(e, _)| e["disabled"] == true)
+            .filter_map(|(_, t)| t.as_str().map(str::to_string))
+            .collect()
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// After `render-frame`: warn on stderr about each failing expression and return them. What the
+/// render hit (`hit`), in every comp it drew, plus the syntax errors that disabled an expression in
+/// the rendered comp, which it never evaluates. An app that doesn't name what it hit (an older
+/// bridge, `hit` is `None`) gets the rendered comp's own check instead; one without the query gets
+/// a "could not check" warning, not a clean result. What the render hit is kept when the syntax
+/// check can't run.
+fn frame_expression_errors(b: &mut Backend, hit: Option<Vec<String>>, comp: &Value, time: f64) -> Vec<String> {
+    let reply = b.exec("expr.errors", json!({"comp": comp, "time": time}));
+    let (check, hit) = match hit {
+        Some(hit) => (syntax_errors(reply), hit),
+        None => (expression_errors(reply), vec![]),
+    };
+    if let Err(e) = &check {
+        note!("warning: could not check expressions: {e}");
+    }
+    let mut errors = check.unwrap_or_default();
+    for e in hit {
+        if !errors.contains(&e) {
+            errors.push(e);
+        }
+    }
+    for e in &errors {
+        note!("warning: expression error: {e}");
+    }
+    errors
+}
+
+/// After `render`: warn on stderr about each failing expression and add `expressionErrors` to the
+/// result of the item that hit it. Two sources: the failures the render itself hit on any frame, in
+/// any comp it rendered (the session records them as it renders), and the syntax errors that
+/// disabled an expression in the item's comp, which a render never evaluates ([`syntax_errors`] of
+/// `expr.errors` at its first frame). An expression that fails only where the render doesn't
+/// evaluate it (a layer it doesn't draw) isn't reported. Each item lists every failure once, and a
+/// failure is warned about once even when several items hit it. `checks` holds each rendered
+/// item's (result index, queue item id, comp id, first frame time).
+fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, u64, f64)>) {
+    let mut warned = std::collections::HashSet::new();
+    let mut checked: std::collections::HashMap<(u64, u64), ExpressionCheck> = std::collections::HashMap::new();
+    for (i, item, comp, time) in checks {
+        let start =
+            checked.entry((comp, time.to_bits())).or_insert_with(|| syntax_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})))).clone();
+        let mut errors = start.clone().unwrap_or_default();
+        for (_, found) in s.render_expression_errors().iter().filter(|(id, _)| *id == item) {
+            for e in found {
+                let text = e.describe(&s.project.item(ItemId(e.comp)).map(|c| c.name.clone()).unwrap_or_default());
+                if !errors.contains(&text) {
+                    errors.push(text);
+                }
+            }
+        }
+        if let Err(e) = &start
+            && warned.insert(format!("could not check expressions: {e}"))
+        {
+            warn_expression_errors(&start);
+        }
+        for e in &errors {
+            if warned.insert(e.clone()) {
+                note!("warning: expression error: {e}");
+            }
+        }
+        if !errors.is_empty()
+            && let Some(r) = results.get_mut(i)
+        {
+            r["expressionErrors"] = json!(errors);
+        }
+    }
 }
 
 /// `commands` / `exec --list`: every engine command (id, label, shortcut, params doc; with

@@ -606,10 +606,11 @@ async fn propagate(s: &mut Session, comp: ItemId, layer: LayerId, effect: Uid, d
         post(WorkerReply::Segs { segs });
     }
     if let Some(e) = s.events.iter().find_map(|e| match e {
-        Event::Toast { message, error: true } => Some(message.clone()),
+        Event::Toast { message, error: true } => Some(message.as_str()),
         _ => None,
     }) {
-        return Err(e);
+        let object_matte = s.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(effect)).is_some_and(crate::roto::is_object_matte);
+        return Err(crate::roto::JobWords::of(object_matte).reason(e).to_string());
     }
     Ok(())
 }
@@ -720,6 +721,11 @@ pub struct OffloadedJob {
     /// The analysed group as the job started: its result is merged with what changed since
     /// ([`merge_group`]).
     base: Option<Box<PropGroup>>,
+    /// What a Roto Brush Freeze started from: its result is refused when that changed.
+    roto_started: Option<crate::roto::Started>,
+    /// The job works on an Object Matte (else a Roto Brush), as it started: the job is named for
+    /// it even when the effect is removed before the worker replies.
+    pub(crate) object_matte: bool,
 }
 
 /// A Render Queue job running in a worker (see [`crate::render_queue::RenderJob`]).
@@ -752,6 +758,14 @@ impl Session {
         let id = next_id();
         let inbox = Arc::new(Inbox::default());
         let base = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(uid)).cloned().map(Box::new);
+        let roto_started = (kind == JobKind::RotoFreeze)
+            .then(|| {
+                let l = self.project.comp(comp)?.layer(layer)?;
+                let g = l.props.find_group(uid)?;
+                Some(crate::roto::Started::of(g))
+            })
+            .flatten();
+        let object_matte = base.as_deref().is_some_and(crate::roto::is_object_matte);
         let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
         off.start(req, inbox.clone())?;
         self.offloaded.push(OffloadedJob {
@@ -765,6 +779,8 @@ impl Session {
             segs: 0,
             started: web_time::Instant::now(),
             base,
+            roto_started,
+            object_matte,
         });
         self.events.push(Event::ProjectChanged { revision: self.revision });
         Ok(())
@@ -827,6 +843,20 @@ impl Session {
         }
         for (id, kind, comp, layer, group, message, base) in results {
             let uid = group.uid;
+            // The merge takes a Freeze although its frames or strokes changed since: that edit
+            // left the frozen mattes as they were when the job started, empty.
+            let refused = self
+                .offloaded
+                .iter()
+                .find(|j| j.id == id)
+                .and_then(|j| j.roto_started.as_ref())
+                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
+            if let Some(what) = refused {
+                if let Some(job) = self.offloaded.iter_mut().find(|j| j.id == id) {
+                    job.progress.error = Some(format!("the {what} changed while freezing"));
+                }
+                continue;
+            }
             let r = self.edit(kind.label(), None, |p, _| {
                 let g = p
                     .comp_mut(comp)
@@ -863,24 +893,34 @@ impl Session {
         let mut done = vec![];
         self.offloaded.retain(|j| {
             if j.progress.finished {
-                done.push((j.kind, j.progress.clone(), j.segs));
+                done.push((j.kind, j.progress.clone(), j.segs, j.object_matte));
             }
             !j.progress.finished
         });
-        for (kind, p, segs) in done {
+        for (kind, p, segs, object_matte) in done {
             changed = true;
             self.offload_log.push((kind, p.error.clone().or_else(|| p.cancelled.then(|| "stopped".to_string()))));
             if self.offload_log.len() > 32 {
                 self.offload_log.remove(0);
                 self.offload_log_start = self.offload_log_start.saturating_add(1);
             }
+            // A propagation is worded as when it runs here, for the effect it started on; other
+            // jobs are named by their undo step.
+            let roto = (kind == JobKind::RotoPropagate).then(|| crate::roto::JobWords::of(object_matte));
             if let Some(e) = p.error {
-                self.events.push(Event::Toast { message: format!("{}: {e}", kind.label()), error: true });
+                let message = roto.map_or_else(|| format!("{}: {e}", kind.label()), |w| w.failed(&e));
+                self.events.push(Event::Toast { message, error: true });
             } else if p.cancelled {
-                let kept = if segs > 0 { format!(" ({segs} frame(s) kept)") } else { String::new() };
-                self.events.push(Event::Toast { message: format!("{} stopped{kept}", kind.label()), error: false });
-            } else if kind == JobKind::RotoPropagate {
-                self.events.push(Event::Toast { message: format!("Roto Brush: propagated {} frame(s) in {:.1} s", segs, p.elapsed), error: false });
+                let message = match roto {
+                    Some(w) => {
+                        let kept = if segs > 0 { format!(" ({segs} frame(s) kept)") } else { String::new() };
+                        format!("{}: stopped{kept}", w.name)
+                    }
+                    None => format!("{} stopped", kind.label()),
+                };
+                self.events.push(Event::Toast { message, error: false });
+            } else if let Some(w) = roto {
+                self.events.push(Event::Toast { message: w.propagated(segs, p.elapsed), error: false });
             }
             // Rendered frames depend on the result (an analysis' group, the segmentation cache);
             // not on a plan summary (`warp.status` only).

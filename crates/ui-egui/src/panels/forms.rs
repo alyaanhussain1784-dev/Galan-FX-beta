@@ -59,36 +59,77 @@ pub struct Field {
     pub key: String,
     pub label: String,
     pub kind: FieldKind,
+    /// Show this field only while the field named `.0` holds the value `.1` (see [`Form::shows`]).
+    /// A hidden field keeps its value but is not applied: the command only receives fields that
+    /// show.
+    pub show_if: Option<(String, Value)>,
 }
 
 impl Field {
+    /// Show this field only while the field keyed `key` holds `value` (see [`Field::show_if`]).
+    pub fn shown_while(mut self, key: &str, value: Value) -> Field {
+        self.show_if = Some((key.into(), value));
+        self
+    }
+
+    /// The field's value as a command parameter; `None` for a Note, which has none.
+    fn param_value(&self) -> Option<Value> {
+        match &self.kind {
+            FieldKind::Number { value, .. } => Some(json!(value)),
+            FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => Some(json!(s)),
+            FieldKind::StringList { items, .. } => Some(items.iter().map(|item| Value::String(item.text.clone())).collect()),
+            FieldKind::Note(_) => None,
+            FieldKind::Bool(b) => Some(json!(b)),
+            FieldKind::Choice { options, sel } => Some(options.get(*sel).map(|o| o.1.clone()).unwrap_or(Value::Null)),
+        }
+    }
+
+    /// What the field's control is for assistive technology, with what it holds; `None` for a
+    /// Note, which is text, and a StringList, whose rows name themselves.
+    fn control(&self) -> Option<crate::a11y::FieldControl<'_>> {
+        use crate::a11y::FieldControl;
+        match &self.kind {
+            FieldKind::Number { .. } => Some(FieldControl::Number),
+            FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => Some(FieldControl::Text(s)),
+            FieldKind::Bool(b) => Some(FieldControl::CheckBox(*b)),
+            FieldKind::Choice { options, sel } => Some(FieldControl::Choice(options.get(*sel).map_or("", |o| tr(&o.0)))),
+            FieldKind::StringList { .. } | FieldKind::Note(_) => None,
+        }
+    }
+
     pub fn num(key: &str, label: &str, value: f64) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Number { value, speed: 1.0 } }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Number { value, speed: 1.0 }, show_if: None }
     }
     pub fn text(key: &str, label: &str, value: &str) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Text(value.into()) }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Text(value.into()), show_if: None }
     }
     pub fn string_list(key: &str, label: &str, items: Vec<String>) -> Field {
         let items = items.into_iter().map(StringListItem::new).collect();
-        Field { key: key.into(), label: label.into(), kind: FieldKind::StringList { items, next_editor: 0 } }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::StringList { items, next_editor: 0 }, show_if: None }
     }
     pub fn path(key: &str, label: &str, value: &str, exts: &[&str]) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect() } }
+        Field {
+            key: key.into(),
+            label: label.into(),
+            kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect() },
+            show_if: None,
+        }
     }
     pub fn save_path(key: &str, label: &str, value: &str) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::SavePath(value.into()) }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::SavePath(value.into()), show_if: None }
     }
     pub fn note(key: &str, text: &str) -> Field {
-        Field { key: key.into(), label: String::new(), kind: FieldKind::Note(text.into()) }
+        Field { key: key.into(), label: String::new(), kind: FieldKind::Note(text.into()), show_if: None }
     }
     pub fn bool(key: &str, label: &str, value: bool) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Bool(value) }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Bool(value), show_if: None }
     }
     pub fn choice(key: &str, label: &str, options: &[(&str, Value)], sel: usize) -> Field {
         Field {
             key: key.into(),
             label: label.into(),
             kind: FieldKind::Choice { options: options.iter().map(|(l, v)| (l.to_string(), v.clone())).collect(), sel },
+            show_if: None,
         }
     }
 }
@@ -102,18 +143,23 @@ pub struct Form {
 }
 
 impl Form {
-    /// The command parameters: `base` plus every field.
+    /// Whether a field shows: its `show_if`, if it has one, names a field that must hold the
+    /// value it waits for. The command only gets fields that show.
+    pub fn shows(&self, f: &Field) -> bool {
+        match &f.show_if {
+            None => true,
+            Some((key, want)) => self.fields.iter().any(|o| &o.key == key && o.param_value().as_ref() == Some(want)),
+        }
+    }
+
+    /// The command parameters: `base` plus every field that shows.
     pub fn params(&self) -> Value {
         let mut m: Map<String, Value> = self.base.as_object().cloned().unwrap_or_default();
         for f in &self.fields {
-            let v = match &f.kind {
-                FieldKind::Number { value, .. } => json!(value),
-                FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => json!(s),
-                FieldKind::StringList { items, .. } => items.iter().map(|item| Value::String(item.text.clone())).collect(),
-                FieldKind::Note(_) => continue,
-                FieldKind::Bool(b) => json!(b),
-                FieldKind::Choice { options, sel } => options.get(*sel).map(|o| o.1.clone()).unwrap_or(Value::Null),
-            };
+            if !self.shows(f) {
+                continue;
+            }
+            let Some(v) = f.param_value() else { continue };
             match f.key.split_once('[') {
                 Some((name, idx)) => {
                     let i: usize = idx.trim_end_matches(']').parse().unwrap_or(0);
@@ -312,6 +358,12 @@ fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &m
         Field::bool("preserveRgb", "Preserve RGB", f.preserve_rgb),
         Field::bool("linearLight", "Interpret As Linear Light", f.linear_light),
     ];
+    // Color ▸ Tone Map HDR to SDR: it shows while the dialog assigns Rec. 2100 HLG, in its place
+    // after Assign Profile, and keeps its value while the selection moves away and back. Footage
+    // the dialog newly assigns HLG starts with it on, as importing HLG footage does.
+    let tone_map = if f.color_profile == Some(effectcraft_engine::project::ColorSpace::Rec2100Hlg) { f.tone_map_hdr } else { true };
+    let at = fields.iter().position(|x| x.key == "colorProfile").map_or(fields.len(), |i| i + 1);
+    fields.insert(at, Field::bool("toneMapHdr", "Tone Map HDR to SDR", tone_map).shown_while("colorProfile", json!("rec2100hlg")));
     // Color ▸ Cineon Settings (DPX and Cineon files). The converted points show in the
     // footage's Units, and `pointUnits` reads them back in those units when Units changes.
     if f.is_cineon_file() {
@@ -721,32 +773,9 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                 ),
             ],
         ),
-        "file.interpretFootage" | "file.interpretProxy"
-            if !has(
-                p,
-                &[
-                    "frameRate",
-                    "alpha",
-                    "loop",
-                    "pixelAspect",
-                    "colorProfile",
-                    "fields",
-                    "invertAlpha",
-                    "matteColor",
-                    "linearLight",
-                    "startFrame",
-                    "logConversion",
-                    "cineonUnits",
-                    "pointUnits",
-                    "convertedBlack",
-                    "convertedWhite",
-                    "tenBitBlack",
-                    "tenBitWhite",
-                    "currentGamma",
-                    "highlightRolloff",
-                ],
-            ) =>
-        {
+        // Any setting given applies without the dialog (the dialog would send its own value for
+        // it); naming only the footage opens it.
+        "file.interpretFootage" | "file.interpretProxy" if p.as_object().is_none_or(|m| m.keys().all(|k| k == "items" || k == "item")) => {
             let proxy = id == "file.interpretProxy";
             let Some(form) = interpret_footage_form(s, proxy, &mut base) else { return false };
             form
@@ -861,7 +890,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         // View ▸ Simulate Output ▸ My Custom RGB…
         "view.customRgb" if p.as_object().is_none_or(|m| m.is_empty()) => {
             let c = &s.prefs.custom_rgb;
-            let num = |k: &str, l: &str, v: f64| Field { key: k.into(), label: l.into(), kind: FieldKind::Number { value: v, speed: 0.001 } };
+            let num = |k: &str, l: &str, v: f64| Field { key: k.into(), label: l.into(), kind: FieldKind::Number { value: v, speed: 0.001 }, show_if: None };
             (
                 "My Custom RGB".into(),
                 vec![
@@ -894,7 +923,7 @@ fn string_list(
     items: &mut Vec<StringListItem>,
     next_editor: &mut u64,
     regs: &mut Vec<(String, egui::Rect, String)>,
-) -> egui::Rect {
+) -> egui::Response {
     let prefix = format!("form.field.{key}");
     let len = items.len();
     let mut remove = None;
@@ -945,13 +974,18 @@ fn string_list(
         }
     })
     .response
-    .rect
 }
 
 /// The label and control rows of a form: the part of [`show_form`] that scrolls.
 fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+        // A field that does not show gets no row at all: no label, no control, no automation id,
+        // and no place in the keyboard order.
+        let shows: Vec<bool> = f.fields.iter().map(|fl| f.shows(fl)).collect();
         for (i, fl) in f.fields.iter_mut().enumerate() {
+            if !shows[i] {
+                continue;
+            }
             ui.label(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
@@ -962,31 +996,19 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     if !std::mem::replace(focused, true) {
                         crate::widgets::focus_on_open(ui.ctx(), &r, &" ".repeat(64));
                     }
-                    r.rect
+                    r
                 }
                 FieldKind::Text(s) => {
                     let r = ui.add(egui::TextEdit::singleline(s).desired_width(220.0));
                     if !std::mem::replace(focused, true) {
                         crate::widgets::focus_on_open(ui.ctx(), &r, s);
                     }
-                    r.rect
+                    r
                 }
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
-                FieldKind::Path { value, .. } => {
+                FieldKind::Path { value, .. } | FieldKind::SavePath(value) => {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
-                        let b = ui.button(tr("Browse…"));
-                        regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
-                        if b.clicked() {
-                            *browse = Some(i);
-                        }
-                        r
-                    })
-                    .inner
-                }
-                FieldKind::SavePath(value) => {
-                    ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
+                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0));
                         let b = ui.button(tr("Browse…"));
                         regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
                         if b.clicked() {
@@ -1004,9 +1026,8 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                         ui.add(egui::Label::new(egui::RichText::new(tr(text.as_str())).small()).wrap())
                     })
                     .inner
-                    .rect
                 }
-                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").rect,
+                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, ""),
                 FieldKind::Choice { options, sel } => {
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
@@ -1021,10 +1042,14 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                             }
                         })
                         .response
-                        .rect
                 }
             };
-            regs.push((format!("form.field.{}", fl.key), r, fl.label.clone()));
+            // The label is drawn in the left column, so the control itself has no name until it
+            // is given one.
+            if let Some(control) = fl.control() {
+                crate::a11y::labelled_field(&r, tr(&fl.label), control);
+            }
+            regs.push((format!("form.field.{}", fl.key), r.rect, fl.label.clone()));
             ui.end_row();
         }
     });
@@ -1038,6 +1063,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let rows: f32 = f
         .fields
         .iter()
+        .filter(|fl| f.shows(fl))
         .map(|fl| match &fl.kind {
             FieldKind::Note(text) => 10.0 + 15.0 * (text.chars().count() as f32 / 40.0).ceil().max(1.0),
             FieldKind::StringList { items, .. } => 30.0 * (items.len() as f32 + 1.0),
@@ -1056,7 +1082,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
             form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
         });
-        valid = f.fields.iter().all(|field| match &field.kind {
+        valid = f.fields.iter().filter(|fl| f.shows(fl)).all(|field| match &field.kind {
             FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
             _ => true,
         });
@@ -1372,6 +1398,60 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("<xmeml"));
     }
 
+    /// Interpret Footage parameters given explicitly apply without the dialog, through both
+    /// commands, and keep the values given: the dialog would send its own fields' values for
+    /// them (Tone Map HDR to SDR on for HLG footage that has it on, Preserve RGB off, the matte
+    /// colour, Start Timecode). Naming only the footage opens the dialog.
+    #[test]
+    fn interpretation_menu_applies_explicit_parameters_without_a_dialog() {
+        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind, Proxy};
+        for command in ["file.interpretFootage", "file.interpretProxy"] {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            let footage = Footage {
+                path: "/m/clip.mov".into(),
+                kind: FootageKind::Video,
+                width: 4,
+                height: 4,
+                has_video: true,
+                duration: effectcraft_engine::time::Tick::from_seconds_f64(1.0),
+                color_profile: Some(ColorSpace::Rec2100Hlg),
+                tone_map_hdr: true,
+                ..Default::default()
+            };
+            let project = std::sync::Arc::make_mut(&mut app.session.project);
+            let item = project.add_item("clip.mov", Default::default(), None, ItemKind::Footage(footage.clone()));
+            project.item_mut(item).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: true }));
+            app.session.state.project_selection = vec![item];
+            let ctx = egui::Context::default();
+            for params in [
+                json!({"toneMapHdr": false}),
+                json!({"preserveRgb": true}),
+                json!({"premulColor": [1.0, 0.0, 0.0]}),
+                json!({"overrideStart": false}),
+                json!({"startTimecode": 25}),
+                json!({"guessAlpha": true}),
+            ] {
+                crate::menus::invoke(&mut app, &ctx, command, params.clone()).unwrap();
+                assert!(app.dialog.is_none(), "{command}: {params}");
+            }
+            let it = app.session.project.item(item).unwrap();
+            let footage = if command == "file.interpretProxy" {
+                &it.proxy.as_ref().unwrap().footage
+            } else {
+                let ItemKind::Footage(footage) = &it.kind else { panic!("not footage") };
+                footage
+            };
+            assert!(!footage.tone_map_hdr && footage.preserve_rgb, "{command}: {footage:?}");
+            assert_eq!((footage.premul_color, footage.start_timecode), ([1.0, 0.0, 0.0], Some(25)), "{command}");
+            // Naming only the footage opens the dialog, with either key.
+            for params in [json!({"items": [item.0]}), json!({"item": item.0})] {
+                app.dialog = None;
+                crate::menus::invoke(&mut app, &ctx, command, params.clone()).unwrap();
+                assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}: {params}");
+            }
+        }
+    }
+
     #[test]
     fn interpretation_menu_applies_explicit_cineon_parameters_without_a_dialog() {
         use effectcraft_engine::project::{Footage, FootageKind, ItemKind, Proxy};
@@ -1547,6 +1627,262 @@ mod tests {
         let Some(FieldKind::Note(text)) = note else { panic!("no sequence note: {note:?}") };
         assert!(text.contains("2 missing frames (3–4)") && text.contains("the previous frame is held"), "{text}");
         assert!(!text.contains("color bars"), "{text}");
+    }
+
+    /// Interpret Footage ▸ Color shows Tone Map HDR to SDR for Rec. 2100 HLG footage only, with
+    /// an automation id, and OK sets it through `file.interpretFootage`.
+    #[test]
+    fn interpret_footage_shows_tone_map_hdr_for_hlg() {
+        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind};
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let clip = |profile: Option<ColorSpace>| {
+            ItemKind::Footage(Footage {
+                path: "/m/clip.mov".into(),
+                kind: FootageKind::Video,
+                width: 4,
+                height: 4,
+                has_video: true,
+                color_profile: profile,
+                tone_map_hdr: profile == Some(ColorSpace::Rec2100Hlg),
+                ..Default::default()
+            })
+        };
+        let project = std::sync::Arc::make_mut(&mut app.session.project);
+        let hlg = project.add_item("hlg.mov", Default::default(), None, clip(Some(ColorSpace::Rec2100Hlg)));
+        let pq = project.add_item("pq.mov", Default::default(), None, clip(Some(ColorSpace::Rec2100Pq)));
+        let keys = |app: &EffectcraftApp| {
+            let f = &app.dialog_state.form;
+            f.fields.iter().filter(|fl| f.shows(fl)).map(|f| f.key.clone()).collect::<Vec<_>>()
+        };
+        app.session.state.project_selection = vec![pq];
+        assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
+        assert!(!keys(&app).iter().any(|k| k == "toneMapHdr"), "the checkbox shows for a profile that is not Rec. 2100 HLG: {:?}", keys(&app));
+        app.session.state.project_selection = vec![hlg];
+        assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
+        let k = keys(&app);
+        let at = k.iter().position(|k| k == "toneMapHdr").unwrap_or_else(|| panic!("no toneMapHdr: {k:?}"));
+        assert_eq!(k[at - 1], "colorProfile", "{k:?}");
+        assert!(matches!(app.dialog_state.form.fields[at].kind, FieldKind::Bool(true)));
+        ctx.run_ui(Default::default(), |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(&mut app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert!(app.auto.find("form.field.toneMapHdr").is_some());
+        // Unticked, OK turns it off.
+        app.dialog_state.form.fields[at].kind = FieldKind::Bool(false);
+        let params = app.dialog_state.form.params();
+        assert_eq!(params["toneMapHdr"], false, "{params}");
+        app.session.execute("file.interpretFootage", params).unwrap();
+        let Some(ItemKind::Footage(f)) = app.session.project.item(hlg).map(|i| &i.kind) else { panic!("not footage") };
+        assert!(!f.tone_map_hdr && f.color_profile == Some(ColorSpace::Rec2100Hlg));
+        // Opened again, the box shows it off.
+        assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
+        assert!(matches!(app.dialog_state.form.fields[at].kind, FieldKind::Bool(false)), "{:?}", keys(&app));
+    }
+
+    /// Tone Map HDR to SDR follows the profile selected in the dialog, not the saved one: it
+    /// shows exactly while Assign Profile is Rec. 2100 HLG, in its place right after it, and
+    /// keeps its value while the selection moves away and comes back. While it does not show,
+    /// OK sends nothing, so the footage keeps what it stored; a newly assigned HLG profile
+    /// starts the box on, as an HLG import does.
+    #[test]
+    fn interpret_footage_tone_map_follows_the_assigned_profile() {
+        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind};
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let clip = std::sync::Arc::make_mut(&mut app.session.project).add_item(
+            "rec709.mov",
+            Default::default(),
+            None,
+            ItemKind::Footage(Footage {
+                path: "/m/rec709.mov".into(),
+                kind: FootageKind::Video,
+                width: 4,
+                height: 4,
+                has_video: true,
+                color_profile: Some(ColorSpace::Rec709),
+                ..Default::default()
+            }),
+        );
+        app.session.state.project_selection = vec![clip];
+        assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
+        let show = |app: &mut EffectcraftApp| {
+            ctx.run_ui(Default::default(), |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(app, ui.ctx());
+            })
+            .textures_delta
+            .clear();
+        };
+        let pick = |app: &mut EffectcraftApp, profile: &str| {
+            let f = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "colorProfile").expect("no Assign Profile");
+            let FieldKind::Choice { options, sel } = &mut f.kind else { panic!("Assign Profile is not a choice") };
+            *sel = options.iter().position(|(_, v)| v == profile).unwrap();
+        };
+        // Only the last drawn frame counts: `Registry::find` also answers from the previous one.
+        let tone_shown = |app: &EffectcraftApp| app.auto.elements.iter().any(|e| e.id == "form.field.toneMapHdr");
+        let tone_field = |app: &EffectcraftApp| app.dialog_state.form.fields.iter().find(|f| f.key == "toneMapHdr").map(|f| f.kind.clone());
+
+        // Assign Profile is Rec. 709: no checkbox, and OK sends no toneMapHdr — even though a
+        // newly assigned HLG profile would default the box on, that value must not leak out.
+        show(&mut app);
+        assert!(!tone_shown(&app), "the checkbox shows for a profile that is not Rec. 2100 HLG");
+        assert!(app.dialog_state.form.params().get("toneMapHdr").is_none(), "{:?}", app.dialog_state.form.params());
+        let params = app.dialog_state.form.params();
+        app.session.execute("file.interpretFootage", params).unwrap();
+        let Some(ItemKind::Footage(f)) = app.session.project.item(clip).map(|i| &i.kind) else { panic!("not footage") };
+        assert!(!f.tone_map_hdr && f.color_profile == Some(ColorSpace::Rec709));
+
+        // Picking Rec. 2100 HLG in the dialog makes the checkbox appear on, right after
+        // Assign Profile: a newly assigned HLG profile tone maps, as its import would.
+        pick(&mut app, "rec2100hlg");
+        show(&mut app);
+        assert!(tone_shown(&app), "assigning Rec. 2100 HLG shows no Tone Map checkbox");
+        assert!(matches!(tone_field(&app), Some(FieldKind::Bool(true))), "a newly assigned HLG profile must start tone mapped");
+        // The checkbox is in its place after Assign Profile: it comes next in the drawn order
+        // the automation registry records (and the keyboard walks).
+        let drawn: Vec<&str> = app.auto.elements.iter().map(|e| e.id.as_str()).collect();
+        let prof = drawn.iter().position(|id| *id == "form.field.colorProfile").unwrap();
+        assert_eq!(drawn.get(prof + 1).copied(), Some("form.field.toneMapHdr"), "the checkbox is not right after Assign Profile: {drawn:?}");
+        // A screen reader gets each label as its control's name: the checkbox's, Assume this
+        // frame rate's spin button, Matte color's text field and Assign Profile's drop-down.
+        assert_controls_named_by_labels(&mut app, &ctx);
+
+        // Moving the selection away hides it and back restores the value edited in the dialog.
+        let at = app.dialog_state.form.fields.iter().position(|f| f.key == "toneMapHdr").unwrap();
+        app.dialog_state.form.fields[at].kind = FieldKind::Bool(false);
+        pick(&mut app, "rec709");
+        show(&mut app);
+        assert!(!tone_shown(&app), "the checkbox stayed while the profile moved away");
+        assert!(app.dialog_state.form.params().get("toneMapHdr").is_none(), "{:?}", app.dialog_state.form.params());
+        pick(&mut app, "rec2100hlg");
+        show(&mut app);
+        assert!(tone_shown(&app), "the checkbox did not come back with the profile");
+        assert!(matches!(tone_field(&app), Some(FieldKind::Bool(false))), "the checkbox lost its value while hidden");
+        assert_eq!(app.dialog_state.form.params()["toneMapHdr"], false);
+
+        // OK applies both values, as `file.interpretFootage` does with both.
+        let params = app.dialog_state.form.params();
+        assert_eq!(params["colorProfile"], "rec2100hlg", "{params}");
+        app.session.execute("file.interpretFootage", params).unwrap();
+        let Some(ItemKind::Footage(f)) = app.session.project.item(clip).map(|i| &i.kind) else { panic!("not footage") };
+        assert!(!f.tone_map_hdr && f.color_profile == Some(ColorSpace::Rec2100Hlg));
+    }
+
+    /// Draws one frame of the open dialog with `input`, and returns what it gives the platform.
+    fn draw_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, input: egui::RawInput) -> egui::PlatformOutput {
+        let mut out = ctx.run_ui(input, |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        out.platform_output
+    }
+
+    /// Draws the open form with the accessibility tree on and checks that every control the form
+    /// shows is named by its field's translated label, with the role its kind takes and what it
+    /// holds: a spin button's number, a text field's text, a check box's state, a drop-down's
+    /// whole choice.
+    fn assert_controls_named_by_labels(app: &mut EffectcraftApp, ctx: &egui::Context) {
+        use egui::accesskit::{Role, Toggled};
+        ctx.enable_accesskit();
+        // A dialog's first frame only measures it; the second one is what a screen reader reads.
+        draw_dialog(app, ctx, Default::default());
+        let tree = draw_dialog(app, ctx, Default::default()).accesskit_update.expect("a frame drawn with the accessibility tree on");
+        let f = &app.dialog_state.form;
+        let mut checked = 0;
+        for fl in f.fields.iter().filter(|fl| f.shows(fl)) {
+            let role = match &fl.kind {
+                FieldKind::Number { .. } => Role::SpinButton,
+                FieldKind::Text(_) | FieldKind::Path { .. } | FieldKind::SavePath(_) => Role::TextInput,
+                FieldKind::Bool(_) => Role::CheckBox,
+                FieldKind::Choice { .. } => Role::ComboBox,
+                FieldKind::StringList { .. } | FieldKind::Note(_) => continue,
+            };
+            let name = tr(&fl.label);
+            let named: Vec<&egui::accesskit::Node> = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.role() == role && n.label() == Some(name)).collect();
+            let [node] = named.as_slice() else {
+                let roles: Vec<String> = tree.nodes.iter().map(|(_, n)| format!("{:?} {:?}", n.role(), n.label())).collect();
+                panic!("{}: {} {role:?} nodes named {name:?}, not one: {roles:?}", f.title, named.len());
+            };
+            match &fl.kind {
+                FieldKind::Number { value, .. } => assert_eq!(node.numeric_value(), Some(*value), "{name}"),
+                FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => assert_eq!(node.value(), Some(s.as_str()), "{name}"),
+                FieldKind::Bool(b) => assert_eq!(node.toggled(), Some(if *b { Toggled::True } else { Toggled::False }), "{name}"),
+                FieldKind::Choice { options, sel } => {
+                    assert_eq!(node.value(), Some(tr(&options[*sel].0)), "{name}");
+                    assert_eq!(node.is_expanded(), Some(false), "{name}: its list is closed");
+                }
+                FieldKind::StringList { .. } | FieldKind::Note(_) => {}
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "{}: no control was checked", f.title);
+    }
+
+    /// Text and path fields carry their labels too: Null Settings' Name holds the layer's name,
+    /// and a file to write (Export Adobe Premiere Pro Project's File) and a file to read (My
+    /// Custom RGB's ICC profile) are named apart from their Browse… buttons.
+    #[test]
+    fn form_text_and_path_fields_are_named_by_their_labels() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
+        app.session.execute("layer.newNull", json!({})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "layer.settings", json!({})).unwrap();
+        let null = app.session.active_comp().and_then(|c| c.layer(*app.session.state.selected_layers.first()?)).map(|l| l.name.clone());
+        assert!(
+            matches!(&app.dialog_state.form.fields[..], [Field { kind: FieldKind::Text(t), .. }] if Some(t) == null.as_ref()),
+            "Null Settings does not hold the layer's name {null:?}: {:?}",
+            app.dialog_state.form.fields
+        );
+        assert_controls_named_by_labels(&mut app, &ctx);
+        for (command, kind) in [("file.exportTimeline", "SavePath"), ("view.customRgb", "Path")] {
+            app.dialog = None;
+            crate::menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
+            assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}");
+            let has = |fl: &Field| matches!((&fl.kind, kind), (FieldKind::SavePath(_), "SavePath") | (FieldKind::Path { .. }, "Path"));
+            assert!(app.dialog_state.form.fields.iter().any(has), "{command} has no {kind} field");
+            assert_controls_named_by_labels(&mut app, &ctx);
+        }
+    }
+
+    /// A form's drop-down says it is expanded while its list is open, as a screen reader needs to
+    /// know where the choices went.
+    #[test]
+    fn a_form_choice_is_expanded_while_its_list_is_open() {
+        use egui::accesskit::Role;
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.exportTimeline", json!({})).unwrap();
+        let label =
+            app.dialog_state.form.fields.iter().find(|fl| matches!(fl.kind, FieldKind::Choice { .. })).map(|fl| tr(&fl.label).to_string()).expect("a choice");
+        ctx.enable_accesskit();
+        let mut draw = |events: Vec<egui::Event>| {
+            let tree = draw_dialog(&mut app, &ctx, egui::RawInput { events, ..Default::default() })
+                .accesskit_update
+                .expect("a frame drawn with the accessibility tree on");
+            tree.nodes.into_iter().map(|(_, n)| n).find(|n| n.role() == Role::ComboBox && n.label() == Some(label.as_str()))
+        };
+        // A dialog's first frame only measures it.
+        draw(vec![]);
+        let closed = draw(vec![]).expect("the choice's node");
+        assert_eq!(closed.is_expanded(), Some(false), "{label}");
+        let b = closed.bounds().expect("the choice's bounds");
+        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw(vec![egui::Event::PointerMoved(at), press(true)]);
+        draw(vec![press(false)]);
+        let open = draw(vec![]).expect("the choice's node");
+        assert_eq!(open.is_expanded(), Some(true), "{label}: its list is open");
     }
 
     /// Interpret Footage shows Cineon Settings for DPX footage only. The converted points show in

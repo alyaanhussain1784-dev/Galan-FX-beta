@@ -377,7 +377,7 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let _ = app.session.execute(c, json!({}));
     }
     if close {
-        app.dialog = None;
+app.dialog = None;
     }
 }
 
@@ -412,31 +412,6 @@ fn about_main(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, cmd: &mut
         app.auto.add(&format!("about.{c}"), r, label);
         if !url.is_empty() && resp.clicked() {
             let _ = open::that(url);
-        }
-    }
-            r,
-            6.0,
-            if discord {
-                Color32::from_rgb(0x58, 0x65, 0xf2)
-            } else if resp.hovered() {
-                t.hover
-            } else {
-                t.field_bg
-            },
-        );
-        let foreground = if discord { Color32::WHITE } else { t.text };
-        icons::paint(p, Rect::from_center_size(pos2(r.min.x + 18.0, r.center().y), vec2(15.0, 15.0)), icon, foreground);
-        p.text(pos2(r.min.x + 36.0, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::medium(12.5), foreground);
-        p.text(
-            pos2(r.max.x - 12.0, r.center().y),
-            Align2::RIGHT_CENTER,
-            url,
-            Tokens::ui(11.0),
-            if discord { Color32::from_white_alpha(200) } else { t.text_dim },
-        );
-        app.auto.add(&format!("about.{c}"), r, label);
-        if resp.clicked() {
-            *cmd = Some(c);
         }
         ui.add_space(4.0);
     }

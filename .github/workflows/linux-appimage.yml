@@ -1,0 +1,31 @@
+name: Linux AppImage Build
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libudev-dev libx11-dev libwayland-dev libssl-dev
+
+      - name: Build and package AppImage
+        run: |
+          chmod +x ./packaging/linux/package.sh
+          ./packaging/linux/package.sh --formats "appimage"
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: "**/*.AppImage"

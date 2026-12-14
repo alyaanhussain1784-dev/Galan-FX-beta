@@ -403,16 +403,13 @@ fn about_main(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, cmd: &mut
         (Icon::Sparkle, "Made by Alyaan Hussain", "", ""),
         (Icon::Grid, "Organization: Ilmu", "", ""),
     ];
-    for (icon, label, url, c) in links {
+    for (icon, label, _url, c) in links {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
         let p = ui.painter();
         p.rect_filled(r, 6.0, if resp.hovered() { t.hover } else { t.panel_bg });
         icons::paint(p, Rect::from_center_size(pos2(r.min.x + 18.0, r.center().y), vec2(16.0, 16.0)), icon, t.text);
         p.text(r.min + vec2(44.0, 0.0), Align2::LEFT_CENTER, tr(label), Tokens::medium(12.0), t.text);
         app.auto.add(&format!("about.{c}"), r, label);
-        if !url.is_empty() && resp.clicked() {
-            let _ = open::that(url);
-        }
         ui.add_space(4.0);
     }
 }

@@ -24,13 +24,13 @@
     <string>zh-Hant</string>
   </array>
   <key>CFBundleDisplayName</key>
-  <string>EffectCraft</string>
+  <string>Galan-FX</string>
   <key>CFBundleName</key>
-  <string>EffectCraft</string>
+  <string>Galan-FX</string>
   <key>CFBundleExecutable</key>
-  <string>EffectCraft</string>
+  <string>Galan-FX</string>
   <key>CFBundleIdentifier</key>
-  <string>ai.storyteller.effectcraft</string>
+  <string>ai.galan-fx</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundlePackageType</key>
@@ -60,14 +60,14 @@
   <key>NSRequiresAquaSystemAppearance</key>
   <false/>
   <key>NSHumanReadableCopyright</key>
-  <string>Copyright © the EffectCraft authors. MIT OR Apache-2.0.</string>
+  <string>Copyright © the Galan-FX authors. MIT OR Apache-2.0.</string>
 
   <!-- Projects open from Finder (double-click, Open With, Dock); src/apple_events.rs. -->
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
       <key>CFBundleTypeName</key>
-      <string>EffectCraft Project</string>
+      <string>Galan-FX Project</string>
       <key>CFBundleTypeRole</key>
       <string>Editor</string>
       <key>LSHandlerRank</key>
@@ -75,17 +75,17 @@
       <key>CFBundleTypeIconFile</key>
       <string>EffectCraft</string>
       <key>LSItemContentTypes</key>
-      <array><string>ai.storyteller.effectcraft.document</string></array>
+      <array><string>ai.galan-fx.document</string></array>
     </dict>
   </array>
-  <!-- EffectCraft's own format: the project (.ecproj) and its XML copy (.ecprojx). -->
+  <!-- Galan-FX's own format: the project (.ecproj) and its XML copy (.ecprojx). -->
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>
       <key>UTTypeIdentifier</key>
-      <string>ai.storyteller.effectcraft.document</string>
+      <string>ai.galan-fx.document</string>
       <key>UTTypeDescription</key>
-      <string>EffectCraft Project</string>
+      <string>Galan-FX Project</string>
       <key>UTTypeConformsTo</key>
       <array>
         <string>public.data</string>
@@ -101,7 +101,7 @@
           <string>ecprojx</string>
         </array>
         <key>public.mime-type</key>
-        <array><string>application/x-effectcraft</string></array>
+        <array><string>application/x-galan-fx</string></array>
       </dict>
     </dict>
   </array>
@@ -126,7 +126,7 @@
     </dict>
     <dict>
       <key>UTTypeIdentifier</key>
-      <string>ai.storyteller.effectcraft.qoi</string>
+      <string>ai.galan-fx.qoi</string>
       <key>UTTypeDescription</key>
       <string>QOI Image</string>
       <key>UTTypeConformsTo</key>

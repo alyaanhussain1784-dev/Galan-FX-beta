@@ -905,6 +905,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let resp = ui.interact(area, viewer, Sense::click_and_drag());
     crate::framework::host_canvas(ui.ctx(), viewer);
     let menu_hits_id = egui::Id::unique(("viewer-menu-hits", cid.0));
+    let menu_guide_id = egui::Id::unique(("viewer-menu-guide", cid.0));
     // A right-click an overlay took (the Cryptomatte eyedropper's) opens the menu too.
     let forwarded = ui.data_mut(|d| d.remove_temp::<egui::Pos2>(egui::Id::unique(FORWARDED_SECONDARY)));
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).or(forwarded) {
@@ -917,6 +918,11 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let point = map.to_comp(pos);
         let hits: Vec<(u64, String)> = layers_at(ectx, point).map(|l| (l.id.0, l.name.clone())).collect();
         ui.data_mut(|d| d.insert_temp(menu_hits_id, hits));
+        // The guide's axis, unit and position, not its index: the list can change while the menu
+        // is open (automation, another view), and an index would then name another guide. The unit
+        // matters because a pixel and a percentage guide can share the same raw position.
+        let guide = vt::guide_at(app, comp, &map, pos).and_then(|(index, _)| comp.guides.get(index).map(|g| (g.vertical, g.percent, g.position)));
+        ui.data_mut(|d| d.insert_temp(menu_guide_id, guide));
     }
     let context_layers: Vec<u64> =
         app.session.state.selected_layers.iter().filter(|id| comp.layer(**id).is_some_and(|l| !l.switches.locked)).map(|id| id.0).collect();
@@ -926,6 +932,24 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
         let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+        // A right-click on a guide (otherwise it takes a drag to the rulers to remove one). Find
+        // the clicked guide again by its axis, unit and position, so a changed list cannot
+        // redirect the removal to another guide.
+        let clicked = ui.data(|d| d.get_temp::<Option<(bool, bool, f64)>>(menu_guide_id)).flatten();
+        let index = clicked.and_then(|(vertical, percent, position)| {
+            comp.guides.iter().position(|g| g.vertical == vertical && g.percent == percent && (g.position - position).abs() < 1e-9)
+        });
+        if let Some(index) = index {
+            let params = json!({"comp": cid.0, "index": index});
+            let label = "Remove Guide";
+            let response = ui.button(crate::i18n::context_item("view.removeGuide", &params, label));
+            app.auto.add("viewer.context.removeGuide", response.rect, label);
+            if response.clicked() {
+                context_actions.push(("view.removeGuide".into(), params));
+                ui.close();
+            }
+            ui.separator();
+        }
         if !hits.is_empty() {
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {

@@ -1,6 +1,6 @@
 on:
   schedule:
-    - cron: '0 4 * * 0'  # Weekly on Sunday at 04:00 UTC
+    - cron: '0 4 * * 0' # Weekly on Sunday at 04:00 UTC
   workflow_dispatch: {}
 
 permissions:
@@ -51,12 +51,14 @@ jobs:
           git merge upstream/main --allow-unrelated-histories --no-edit || {
             echo "Merge conflicts occurred; committing conflict markers for review"
             git add -A
-            git commit -m "Merge upstream/main (conflicts need resolution)
+            git commit -F - <<'EOF' || true
+Merge upstream/main (conflicts need resolution)
 
 This commit contains conflict markers from the merge of upstream/main.
 Please review and resolve all conflicts before merging this PR.
 
-Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}" || true
+Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}
+EOF
           }
 
       - name: List modified files in watched paths

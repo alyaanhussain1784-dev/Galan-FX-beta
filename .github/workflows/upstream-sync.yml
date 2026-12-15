@@ -48,7 +48,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge upstream/main --allow-unrelated-histories --no-edit || {
+          if ! git merge upstream/main --allow-unrelated-histories --no-edit; then
             echo "Merge conflicts occurred; committing conflict markers for review"
             git add -A
             git commit -F - <<'EOF' || true
@@ -59,7 +59,7 @@ Please review and resolve all conflicts before merging this PR.
 
 Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}
 EOF
-          }
+          fi
 
       - name: List modified files in watched paths
         if: steps.check.outputs.has_changes == 'true'

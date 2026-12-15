@@ -1,6 +1,4 @@
 on:
-  schedule:
-    - cron: '0 4 * * 0' # Weekly on Sunday at 04:00 UTC
   workflow_dispatch: {}
 
 permissions:
@@ -23,94 +21,27 @@ jobs:
           git remote add upstream https://github.com/storytold/effectcraft.git
           git fetch upstream main
 
-      - name: Check for new commits
-        id: check
+      - name: Run upstream sync script
+        id: sync
         run: |
-          LOCAL=$(git rev-parse HEAD)
-          UPSTREAM=$(git rev-parse upstream/main)
-          if [ "$LOCAL" = "$UPSTREAM" ]; then
-            echo "No new commits on upstream/main"
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "New commits found on upstream/main"
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "UPSTREAM_SHA=$UPSTREAM" >> "$GITHUB_OUTPUT"
-            echo "SYNC_DATE=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create sync branch
-        if: steps.check.outputs.has_changes == 'true'
-        run: |
-          git checkout -b "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}"
-
-      - name: Merge upstream/main
-        if: steps.check.outputs.has_changes == 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git merge upstream/main --allow-unrelated-histories --no-edit; then
-            echo "Merge conflicts occurred; committing conflict markers for review"
-            git add -A
-            git commit -F - <<'EOF' || true
-Merge upstream/main (conflicts need resolution)
-
-This commit contains conflict markers from the merge of upstream/main.
-Please review and resolve all conflicts before merging this PR.
-
-Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}
-EOF
-          fi
-
-      - name: List modified files in watched paths
-        if: steps.check.outputs.has_changes == 'true'
-        id: changed
-        run: |
-          WATCHED_PATHS=(
-            "crates/ui-egui"
-            "apps/effectcraft"
-            "packaging"
-            "xtask"
-            "Cargo.toml"
-          )
-
-          CHANGED_FILES=""
-          for path in "${WATCHED_PATHS[@]}"; do
-            FILES=$(git diff --name-only HEAD~1..HEAD -- "$path" 2>/dev/null || true)
-            if [ -n "$FILES" ]; then
-              CHANGED_FILES="${CHANGED_FILES}${FILES}"$'\n'
-            fi
-          done
-
-          if [ -n "$CHANGED_FILES" ]; then
-            {
-              echo "changed_files<<EOF"
-              printf '%s' "$CHANGED_FILES" | sort -u
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "changed_files=No files changed in watched paths" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Push sync branch
-        if: steps.check.outputs.has_changes == 'true'
-        run: |
-          git push origin "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}" --force
+          chmod +x scripts/sync-upstream.sh
+          ./scripts/sync-upstream.sh
 
       - name: Create Pull Request
-        if: steps.check.outputs.has_changes == 'true'
+        if: steps.sync.outputs.has_changes == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          branch: "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}"
-          title: "Sync upstream/main (${{ format('{0:.7}', steps.check.outputs.UPSTREAM_SHA) }})"
+          branch: ${{ steps.sync.outputs.branch_name }}
+          title: "Sync upstream/main (${{ steps.sync.outputs.short_sha }})"
           body: |
-            Automated weekly sync from `storytold/effectcraft` (upstream/main).
+            Manual sync from `storytold/effectcraft` (upstream/main).
 
-            **Upstream commit:** `${{ steps.check.outputs.UPSTREAM_SHA }}`
+            **Upstream commit:** `${{ steps.sync.outputs.upstream_sha }}`
 
             **Modified files in watched paths:**
             ```
-            ${{ steps.changed.outputs.changed_files }}
+            ${{ steps.sync.outputs.changed_files }}
             ```
 
             **Conflict resolution:**

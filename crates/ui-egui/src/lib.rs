@@ -15,7 +15,7 @@ pub(crate) mod a11y;
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     name: "Galan-FX",
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.effectcraft.png")),
+    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.galan-fx.png")),
     accent: Some([0xe0, 0x36, 0x8f]),
     id: "galan-fx",
     tagline: "Motion graphics and visual effects",

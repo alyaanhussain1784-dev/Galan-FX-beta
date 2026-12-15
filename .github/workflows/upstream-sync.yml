@@ -1,5 +1,3 @@
-name: Upstream Sync
-
 on:
   schedule:
     - cron: '0 4 * * 0'  # Weekly on Sunday at 04:00 UTC
@@ -32,43 +30,39 @@ jobs:
           UPSTREAM=$(git rev-parse upstream/main)
           if [ "$LOCAL" = "$UPSTREAM" ]; then
             echo "No new commits on upstream/main"
-            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
           else
             echo "New commits found on upstream/main"
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-            echo "UPSTREAM_SHA=$UPSTREAM" >> $GITHUB_OUTPUT
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "UPSTREAM_SHA=$UPSTREAM" >> "$GITHUB_OUTPUT"
+            echo "SYNC_DATE=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create sync branch
         if: steps.check.outputs.has_changes == 'true'
         run: |
-          DATE=$(date +%Y%m%d)
-          git checkout -b sync/upstream-$DATE
+          git checkout -b "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}"
 
       - name: Merge upstream/main
         if: steps.check.outputs.has_changes == 'true'
         run: |
-          # Allow unrelated histories (in case the fork started fresh)
-          # Use a merge strategy that keeps our changes but marks conflicts
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git merge upstream/main --allow-unrelated-histories --no-edit || {
             echo "Merge conflicts occurred; committing conflict markers for review"
-            # Stage all files including conflicted ones
             git add -A
-            # Commit with a clear message about conflicts
             git commit -m "Merge upstream/main (conflicts need resolution)
 
-            This commit contains conflict markers from the merge of upstream/main.
-            Please review and resolve all conflicts before merging this PR.
-            
-            Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}
-            " || true
+This commit contains conflict markers from the merge of upstream/main.
+Please review and resolve all conflicts before merging this PR.
+
+Upstream commit: ${{ steps.check.outputs.UPSTREAM_SHA }}" || true
           }
 
       - name: List modified files in watched paths
         if: steps.check.outputs.has_changes == 'true'
         id: changed
         run: |
-          # List files changed by the merge in our watched directories
           WATCHED_PATHS=(
             "crates/ui-egui"
             "apps/effectcraft"
@@ -76,58 +70,58 @@ jobs:
             "xtask"
             "Cargo.toml"
           )
-          
+
           CHANGED_FILES=""
           for path in "${WATCHED_PATHS[@]}"; do
-            # Get files that differ between our original HEAD and the merge result
             FILES=$(git diff --name-only HEAD~1..HEAD -- "$path" 2>/dev/null || true)
             if [ -n "$FILES" ]; then
               CHANGED_FILES="${CHANGED_FILES}${FILES}"$'\n'
             fi
           done
-          
+
           if [ -n "$CHANGED_FILES" ]; then
-            echo "changed_files<<EOF" >> $GITHUB_OUTPUT
-            echo "$CHANGED_FILES" | sort -u >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
+            {
+              echo "changed_files<<EOF"
+              printf '%s' "$CHANGED_FILES" | sort -u
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
           else
-            echo "changed_files=No files changed in watched paths" >> $GITHUB_OUTPUT
+            echo "changed_files=No files changed in watched paths" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Push sync branch
         if: steps.check.outputs.has_changes == 'true'
         run: |
-          DATE=$(date +%Y%m%d)
-          git push origin sync/upstream-$DATE --force
+          git push origin "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}" --force
 
       - name: Create Pull Request
         if: steps.check.outputs.has_changes == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          branch: sync/upstream-${{ steps.changed.outputs.date || date +%Y%m%d }}
-          title: "Sync upstream/main (${{ steps.check.outputs.UPSTREAM_SHA::7 }})"
+          branch: "sync/upstream-${{ steps.check.outputs.SYNC_DATE }}"
+          title: "Sync upstream/main (${{ format('{0:.7}', steps.check.outputs.UPSTREAM_SHA) }})"
           body: |
             Automated weekly sync from `storytold/effectcraft` (upstream/main).
-            
+
             **Upstream commit:** `${{ steps.check.outputs.UPSTREAM_SHA }}`
-            
+
             **Modified files in watched paths:**
             ```
             ${{ steps.changed.outputs.changed_files }}
             ```
-            
+
             **Conflict resolution:**
-            If the merge had conflicts, this PR contains conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`). 
+            If the merge had conflicts, this PR contains conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
             Please review all conflicts carefully before merging.
-            
+
             **Watched paths:**
             - `crates/ui-egui`
             - `apps/effectcraft`
             - `packaging`
             - `xtask`
             - `Cargo.toml`
-            
+
             Files outside these paths are merged automatically but not listed here.
           labels: |
             upstream-sync

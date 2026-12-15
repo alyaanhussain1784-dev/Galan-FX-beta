@@ -9,7 +9,7 @@ A free, offline-first motion graphics, compositing, and visual effects (VFX) app
 
 **Galan-FX** originally started **6 months ago**. Rather than building every piece of UI and timeline infrastructure from scratch, development shifted to using **EffectCraft** as the base—**debloated** and **specialized for VFX and compositing** workflows.
 
-## Key Features (Seen in Demo)
+## Key Features
 
 - **Composition & Timeline Workflow:** Create new compositions (such as 1080p / 29.97 fps setups), manage multi-layer timelines, adjust transforms (`Anchor Point`, `Position`, `Scale`, `Rotation`, `Opacity`), and queue renders via the **Render Queue**.
 - **Masking & Rotoscoping (Roto Brush):** Draw masks on layers and use **Roto Brush** tools with `Alpha`, `Boundary`, `Overlay`, and `Freeze` views, supporting both classic graph-cut workflows and optional local matte tooling.

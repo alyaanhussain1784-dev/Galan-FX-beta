@@ -1,0 +1,137 @@
+name: Build and Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-check:
+    name: Cargo Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check UI and app crates
+        run: cargo check -p effectcraft-ui-egui -p effectcraft --locked
+
+  build-appimage:
+    name: Build AppImage (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: cargo-check
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0 \
+            libasound2 libpulse0 libvulkan1 libglib2.0-0 \
+            nfpm zsync appstreamcli desktop-file-validate \
+            libgtk-3-0 libwebkit2gtk-4.1-0 \
+            fuse libfuse2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup build environment
+        run: |
+          echo "EFFECTCRAFT_MAINTAINER=Galan-FX maintainers <maintainers@galan-fx.dev>" >> $GITHUB_ENV
+          # Build date for packaging (UTC, YYYY-MM-DD)
+          echo "EFFECTCRAFT_BUILD_DATE=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
+
+      - name: Build AppImage
+        run: |
+          ./packaging/linux/package.sh --formats "appimage"
+
+      - name: Find AppImage artifact
+        id: artifact
+        run: |
+          # Package.sh writes to dist/effectcraft-<version>-linux-<arch>.AppImage
+          # VERSION is read from Cargo.toml workspace.package.version
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            x86_64) ARCH="x86_64" ;;
+            aarch64) ARCH="aarch64" ;;
+          esac
+          APPIMAGE="dist/effectcraft-${VERSION}-linux-${ARCH}.AppImage"
+          if [ ! -f "$APPIMAGE" ]; then
+            echo "Error: AppImage not found at $APPIMAGE"
+            ls -la dist/ || true
+            exit 1
+          fi
+          echo "appimage=$APPIMAGE" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "arch=$ARCH" >> $GITHUB_OUTPUT
+
+      - name: Verify AppImage
+        run: |
+          chmod +x ${{ steps.artifact.outputs.appimage }}
+          ./${{ steps.artifact.outputs.appimage }} --version
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Galan-FX ${{ steps.artifact.outputs.version }} (Linux)
+          body: |
+            Galan-FX ${{ steps.artifact.outputs.version }} - Linux AppImage
+            
+            **SHA256:** `${{ steps.artifact.outputs.sha256 }}`
+            
+            **Installation:**
+            ```bash
+            chmod +x effectcraft-${{ steps.artifact.outputs.version }}-linux-${{ steps.artifact.outputs.arch }}.AppImage
+            ./effectcraft-${{ steps.artifact.outputs.version }}-linux-${{ steps.artifact.outputs.arch }}.AppImage
+            ```
+            
+            This AppImage is self-contained and runs on most Linux distributions (glibc ≥ 2.35).
+            It includes the wgpu GPU compositor (Vulkan/GL) and all built-in effects.
+          files: |
+            ${{ steps.artifact.outputs.appimage }}
+            ${{ steps.artifact.outputs.appimage }}.zsync
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload AppImage artifact (for workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: galan-fx-appimage-${{ steps.artifact.outputs.arch }}
+          path: ${{ steps.artifact.outputs.appimage }}
+          retention-days: 30

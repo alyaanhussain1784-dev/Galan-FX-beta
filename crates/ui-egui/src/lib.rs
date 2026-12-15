@@ -19,7 +19,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     accent: Some([0xe0, 0x36, 0x8f]),
     id: "galan-fx",
     tagline: "Motion graphics and visual effects",
-    repo: "alyaanhussain/galan-fx",
+    repo: "alyaanhussain1784-dev/Galan-FX",
     developer: "Alyaan Hussain",
     former_ids: &[],
     former_names: &[],
